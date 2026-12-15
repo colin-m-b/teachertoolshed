@@ -402,11 +402,88 @@ Countdown/stopwatch for timed tasks, random name picker (the only one that would
 
 ---
 
+## Phase 8 — Stack Splitter: stamped worksheets — BUILT (2026-12-15)
+
+A second way into the same split, for worksheets rather than free writing.
+Coversheets are another piece of paper to lose, forget, or put on the wrong
+student's work; here the teacher's own worksheet carries the identity
+instead, on every page.
+
+### 8a. Stamping (`Stamped worksheets` tab)
+
+- The teacher picks a class list, names the assignment, and drops in the
+  worksheet PDF. Out comes one PDF with a personal copy per student.
+- The **top inch of every page belongs to the stamp**: name, `No. <sid>`,
+  class, assignment, "page n of N", a hairline, and a 0.62in QR at the right.
+  The template's top inch is rendered and checked for ink first; anything
+  there (a "Name:" line, a header) gets a warning, since the stamp would
+  print over it.
+- **Every student needs an ID number**, because the code carries the number
+  and not the name. "Give them numbers" assigns the next free integer above
+  the highest numeric ID in the list, in list order, and saves it to the
+  class list. Existing numbers are never changed, so old scans still match.
+- Payload `TT2|<batch>|<sid>|<page>/<pages>` — no name, no class. Short
+  enough for a 25×25 code. The print run (batch → class list id, class name,
+  assignment, page count, ID list; **no names**) is kept in `localStorage`
+  under `stackSplitter:stampBatches` (newest 300) so a scan can be matched
+  back to its class list.
+- Built in two passes so names keep their diacritics: jsPDF draws every strip
+  with the embedded ToolshedSans font, then pdf-lib embeds the template pages
+  once and draws template + strip onto each new page. Thirty copies of a
+  two-page worksheet ≈ 1MB.
+
+### 8b. Splitting stamped pages (`Split a scan`, auto-detected)
+
+- If any page carries a TT2 code the scan is handled per page: pages are
+  grouped by student and sorted by page number, whatever order they were
+  scanned in. Coversheet (TT1) scans go through the old boundary path
+  untouched.
+- The small code is looked for on the full page first, then in a 4× render
+  of the top 1.4in, then the bottom 1.4in. Found at the bottom (or in the
+  lower half of the page) means the sheet went in upside down: its thumbnail
+  is drawn upright and the exported page is rotated 180°.
+- Review flags: unreadable pages (own row, bigger preview so the printed
+  name can be read, assign student + page number by hand), students with no
+  pages, missing page numbers, duplicate pages, pages from another print run,
+  numbers not on the class list. A page can also be left out.
+- No print-run record in this browser (stamped elsewhere, or record pruned):
+  the review asks which class list to use for names, and for the assignment
+  name used in file names.
+
+### 8c. Export (both modes)
+
+- Export now works from one list of `{owner, pages[], className, assignment}`
+  groups, so both modes share it.
+- New **One combined PDF** button: every student's pages in class-list order
+  in a single file.
+- Stamped scans also write `_report_<class>_<assignment>.csv` beside the
+  PDFs (folder or zip): number, name, pages found/expected, missing pages,
+  notes. BOM included for Excel.
+- Fixed in passing: the inspector's Cancel button added a stray `hidden`
+  class instead of closing the modal.
+
+**Accept (Phase 8):** stamp a two-page A4 worksheet for a class list with two
+un-numbered students → numbering assigns the next free numbers and leaves the
+others alone; a template with a "Name:" line in the top inch is warned about;
+Vietnamese names render correctly. Rasterize the result at 200 DPI, skew it
+slightly, shuffle it, turn one page upside down, drop one page and deface one
+code → the split finds every student, sorts pages, turns the upside-down page,
+lists the defaced page as unreadable and the dropped one as missing; assigning
+the unreadable page by hand clears its warning; zip, folder and combined
+exports all work and the report CSV matches. A coversheet scan still splits
+exactly as before. Zero network requests carry roster or scan data.
+
+**Not built here:** OCR of handwriting. It would need a server call carrying
+student work, which the FERPA posture above and "Explicitly out of scope"
+below rule out. Taking it on means changing those rules first, on purpose.
+
+---
+
 ## Explicitly out of scope (do not build)
 
 - Accounts, auth, Supabase, Stripe, Netlify Functions, emails, analytics.
 - Next.js or any build tooling.
-- New tools or new features beyond persistence described above, **except** the tools specified in their own phases (Presentation Grader, Phase 6; Brain Breaks, Phase 7). PureWrite and Stack Splitter were added the same way, by an added phase, not by widening an existing one.
+- New tools or new features beyond persistence described above, **except** the tools specified in their own phases (Presentation Grader, Phase 6; Brain Breaks, Phase 7; Stack Splitter's stamped worksheets, Phase 8). PureWrite and Stack Splitter were added the same way, by an added phase, not by widening an existing one.
 - Server-side anything.
 
 ## Future (for reference only): cloud sync sketch

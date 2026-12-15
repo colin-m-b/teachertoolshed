@@ -3,7 +3,8 @@
    Stack Splitter
 
    Two halves of one workflow:
-     1. print a QR coversheet per student
+     1. print a QR coversheet per student — or stamp every page of the
+        teacher's own worksheet with a small per-page code (1b)
      2. read those QRs back out of a scan of the collected stack and
         cut it into one PDF per student
 
@@ -84,8 +85,9 @@ function initFilenameSettings() {
 function updateFilenamePreview() {
   const el = $('filename-preview');
   if (!el) return;
-  const real = scan ? groupsOf().filter(g => !g.orphan && g.owner && g.owner.name) : [];
-  const sample = real[0] || { owner: { name: 'Jamie Rivera', sid: '10245' }, start: null };
+  const real = scan ? exportGroups() : [];
+  const sample = real[0] ||
+    { owner: { name: 'Jamie Rivera', sid: '10245' }, className: '8 Athens', assignment: 'Narrative Task' };
   el.innerHTML = 'Example: <strong>' + esc(buildNames([sample])[0]) + '</strong>';
 }
 
@@ -173,6 +175,29 @@ function parsePayload(raw) {
   };
 }
 
+/* ── stamped-page payload ──────────────────────────────────
+
+   TT2|<batch>|<sid>|<page>/<pages>
+
+   Printed in the top strip of every page of a stamped worksheet. It
+   carries the student's number and the page, and deliberately not the
+   name: the name is printed beside it for people to read, and the two
+   are joined back together in this browser from the class list. Short
+   enough to be a 25x25 code, which stays readable at 0.62in. */
+const STAMP_V = 'TT2';
+
+function buildStampPayload(batch, sid, page, pages) {
+  return [STAMP_V, batch, cleanField(sid), page + '/' + pages].join('|');
+}
+function parseStampPayload(raw) {
+  if (typeof raw !== 'string') return null;
+  const p = raw.split('|');
+  if (p.length !== 4 || p[0] !== STAMP_V) return null;
+  const m = p[3].match(/^(\d+)\/(\d+)$/);
+  if (!m || !p[2]) return null;
+  return { batch: p[1], sid: p[2], page: parseInt(m[1], 10), pages: parseInt(m[2], 10), raw: raw };
+}
+
 function newBatchTag() {
   return Math.random().toString(36).slice(2, 6);
 }
@@ -185,6 +210,8 @@ let rosters = [];
 async function initCovers() {
   await ToolshedStore.ready();
   rosters = await ToolshedStore.listRosters();
+  fillRosterSelect($('stamp-roster'));
+  $('stamp-roster').addEventListener('change', checkStampRoster);
   const sel = $('cov-roster');
   if (!rosters.length) {
     sel.innerHTML = '<option value="">No class lists yet</option>';
@@ -354,6 +381,284 @@ async function generateCovers() {
 }
 
 /* ══════════════════════════════════════════════════════════
+   1b · STAMPED WORKSHEETS
+
+   The teacher's own worksheet, one personal copy per student, with a
+   strip across the top of every page: name, number, page n of N, and a
+   small QR. No coversheet to lose or shuffle — every page identifies
+   itself, so the split works whatever order the stack comes back in.
+
+   Built in two passes so names with diacritics survive: jsPDF draws the
+   strips (it already has the embedded Vietnamese-capable font), then
+   pdf-lib lays each strip over the teacher's page. The template is
+   embedded once and referenced from every copy, so thirty copies of a
+   four-page worksheet do not cost thirty times the file size.
+   ══════════════════════════════════════════════════════════ */
+const STRIP_IN = 1.0;           // the top inch belongs to the stamp
+const BATCHES_KEY = 'stackSplitter:stampBatches';
+let stampTemplate = null;       // { name, bytes, sizes:[{w,h}], inked:[pageNo] }
+
+/* A print run is remembered in this browser so a scan can be matched to
+   its class list later without the names ever being in the code. Only
+   ID numbers are kept here; names are looked up from the class list. */
+function loadBatches() {
+  try { return JSON.parse(localStorage.getItem(BATCHES_KEY)) || {}; } catch (e) { return {}; }
+}
+function saveBatch(tag, rec) {
+  const all = loadBatches();
+  all[tag] = rec;
+  const tags = Object.keys(all).sort((a, b) => (all[b].createdAt || '').localeCompare(all[a].createdAt || ''));
+  tags.slice(300).forEach(t => delete all[t]);
+  try { localStorage.setItem(BATCHES_KEY, JSON.stringify(all)); } catch (e) { /* ignore */ }
+}
+
+function fillRosterSelect(sel) {
+  sel.innerHTML = rosters.length
+    ? '<option value="">Choose a class…</option>' +
+      rosters.map(r => `<option value="${esc(r.id)}">${esc(r.name)} — ${r.studentCount} students</option>`).join('')
+    : '<option value="">No class lists yet</option>';
+}
+
+function sidProblems(students) {
+  const missing = students.filter(s => !s.sid);
+  const seen = {}, dupes = [];
+  students.forEach(s => {
+    if (!s.sid) return;
+    const k = s.sid.toLowerCase();
+    if (seen[k] && dupes.indexOf(s.sid) < 0) dupes.push(s.sid);
+    seen[k] = true;
+  });
+  return { missing, dupes };
+}
+
+async function checkStampRoster() {
+  const box = $('stamp-warnings');
+  box.innerHTML = '';
+  const id = $('stamp-roster').value;
+  if (!id) { renderTemplateWarnings(); return; }
+  const roster = await ToolshedStore.getRoster(id);
+  if (!roster) return;
+  const { missing, dupes } = sidProblems(roster.students);
+  let html = '';
+  if (dupes.length) {
+    html += '<div class="notice notice--error"><strong>Two or more students share an ID number:</strong> ' +
+      dupes.map(esc).join(', ') + '. Their pages could not be told apart. Fix the numbers in ' +
+      '<a href="rosters.html">My class lists</a> first.</div>';
+  }
+  if (missing.length) {
+    html += '<div class="notice notice--caution"><p style="margin:0 0 10px"><strong>' + missing.length +
+      ' of ' + roster.students.length + ' students have no ID number.</strong> Each needs one. ' +
+      'Numbering them gives each the next unused number and saves it to the class list — keep using ' +
+      'that list, and a student\'s number never changes.</p>' +
+      '<button class="btn btn--secondary btn--sm" id="stamp-number-btn">Give them numbers</button></div>';
+  }
+  box.innerHTML = html;
+  const b = $('stamp-number-btn');
+  if (b) b.addEventListener('click', numberStudents);
+  renderTemplateWarnings();
+}
+
+/* Numbers are handed out once and kept: the next free integer above the
+   highest number already in use, in class-list order. Nobody already
+   numbered is ever renumbered, so last month's scans still line up. */
+async function numberStudents() {
+  const id = $('stamp-roster').value;
+  const roster = await ToolshedStore.getRoster(id);
+  if (!roster) return;
+  const used = {};
+  let max = 0;
+  roster.students.forEach(s => {
+    if (!s.sid) return;
+    used[s.sid.toLowerCase()] = true;
+    if (/^\d+$/.test(s.sid)) max = Math.max(max, parseInt(s.sid, 10));
+  });
+  let next = max + 1, count = 0;
+  roster.students.forEach(s => {
+    if (s.sid) return;
+    while (used[String(next)]) next++;
+    s.sid = String(next);
+    used[s.sid] = true;
+    next++; count++;
+  });
+  await ToolshedStore.saveRoster(roster);
+  showToast('Numbered ' + count + ' student' + (count === 1 ? '' : 's'));
+  await checkStampRoster();
+}
+
+async function handleTemplate(file) {
+  if (!file) return;
+  if (file.type && file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name)) {
+    showToast('That is not a PDF'); return;
+  }
+  // Drop the old template straight away, so a quick click on Generate
+  // cannot stamp the previous file while this one is still being read.
+  stampTemplate = null;
+  $('stamp-generate').disabled = true;
+  $('stamp-file-info').innerHTML = '<p class="hint">Reading ' + esc(file.name) + '…</p>';
+  try {
+    const pdfjs = await needPdfJs();
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const task = pdfjs.getDocument({ data: bytes.slice(), wasmUrl: 'vendor/wasm/' });
+    const doc = await task.promise;
+    const sizes = [], inked = [];
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    for (let i = 1; i <= doc.numPages; i++) {
+      const page = await doc.getPage(i);
+      const vp1 = page.getViewport({ scale: 1 });
+      sizes.push({ w: vp1.width, h: vp1.height });
+      /* Anything already printed in the top inch would sit under the
+         stamp. Render just that strip and look for ink. */
+      const sc = 1.5, vp = page.getViewport({ scale: sc });
+      canvas.width = vp.width;
+      canvas.height = Math.round(STRIP_IN * 72 * sc);
+      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+      await page.render({ canvasContext: ctx, viewport: vp }).promise;
+      const d = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      let dark = 0;
+      for (let k = 0; k < d.length; k += 4) if (d[k] + d[k + 1] + d[k + 2] < 480) dark++;
+      if (dark / (d.length / 4) > 0.002) inked.push(i);
+      page.cleanup();
+    }
+    task.destroy().catch(() => {});
+    if (!doc.numPages) throw new Error('it has no pages');
+    stampTemplate = { name: file.name, bytes: bytes, sizes: sizes, inked: inked };
+    renderTemplateWarnings();
+  } catch (e) {
+    stampTemplate = null;
+    $('stamp-file-info').innerHTML = '';
+    showToast('Could not read that PDF: ' + e.message, 6000);
+  } finally {
+    $('stamp-generate').disabled = false;
+    $('stamp-file').value = '';
+  }
+}
+
+function renderTemplateWarnings() {
+  const info = $('stamp-file-info');
+  if (!stampTemplate) { info.innerHTML = ''; return; }
+  const t = stampTemplate, n = t.sizes.length;
+  let html = '<p class="hint"><strong>' + esc(t.name) + '</strong> — ' + n + ' page' + (n === 1 ? '' : 's') +
+    ' per student.</p>';
+  if (t.inked.length) {
+    html += '<div class="notice notice--caution">Something is already printed in the top inch of ' +
+      (t.inked.length === n ? 'every page' : 'page' + (t.inked.length > 1 ? 's ' : ' ') + t.inked.join(', ')) +
+      '. The stamp will print over it. Move it down, or remove any "Name:" line, and drop the PDF in again.</div>';
+  }
+  info.innerHTML = html;
+}
+
+/* One strip, drawn in points on a jsPDF page the same size as the
+   template page it will sit on. */
+function stampStrip(doc, font, o) {
+  const IN = 72, w = o.w;
+  const QR = 0.62 * IN, qx = w - 0.45 * IN - QR, qy = 0.24 * IN;
+  drawQr(doc, o.payload, qx, qy, QR);
+
+  const left = 0.5 * IN, maxW = qx - left - 0.25 * IN;
+  const fit = (text, size) => {
+    doc.setFontSize(size);
+    while (size > 7 && doc.getTextWidth(text) > maxW) doc.setFontSize(--size);
+  };
+  doc.setFont(font, 'bold');
+  doc.setTextColor(15, 15, 15);
+  fit(o.name, 15);
+  doc.text(o.name, left, 0.52 * IN);
+
+  const meta = 'No. ' + o.sid + '  ·  ' + o.className + '  ·  ' + o.assignment +
+    '  ·  page ' + o.page + ' of ' + o.pages;
+  doc.setTextColor(80, 80, 80);
+  fit(meta, 9.5);
+  doc.text(meta, left, 0.74 * IN);
+
+  doc.setDrawColor(150, 150, 150);
+  doc.setLineWidth(0.6);
+  doc.line(left, 0.93 * IN, w - 0.45 * IN, 0.93 * IN);
+}
+
+async function generateStamped() {
+  const rosterId = $('stamp-roster').value;
+  const assignment = $('stamp-assignment').value.trim();
+  if (!rosterId) { showToast('Choose a class list'); return; }
+  if (!assignment) { showToast('Name the assignment'); $('stamp-assignment').focus(); return; }
+  if (!stampTemplate) { showToast('Add the worksheet PDF'); return; }
+  const roster = await ToolshedStore.getRoster(rosterId);
+  if (!roster || !roster.students.length) { showToast('That class list is empty'); return; }
+  const { missing, dupes } = sidProblems(roster.students);
+  if (missing.length) { showToast('Number the students without an ID first'); return; }
+  if (dupes.length) { showToast('Two students share an ID number — fix that first'); return; }
+
+  const btn = $('stamp-generate');
+  btn.disabled = true;
+  btn.textContent = 'Building…';
+  try {
+    const [jsPDF, PDFLib] = await Promise.all([needJsPDF(), needPdfLib()]);
+    const t = stampTemplate, n = t.sizes.length, students = roster.students;
+    const batch = newBatchTag();
+
+    // Pass 1: every strip, one jsPDF page per (student, page).
+    const s0 = t.sizes[0];
+    const ov = new jsPDF({ unit: 'pt', format: [s0.w, s0.h], orientation: s0.w > s0.h ? 'l' : 'p' });
+    const font = ToolshedPdfFont.register(ov);
+    let first = true;
+    students.forEach((s, si) => {
+      for (let p = 0; p < n; p++) {
+        const sz = t.sizes[p];
+        if (!first) ov.addPage([sz.w, sz.h], sz.w > sz.h ? 'l' : 'p');
+        first = false;
+        stampStrip(ov, font, {
+          w: sz.w, payload: buildStampPayload(batch, s.sid, p + 1, n),
+          name: s.name, sid: s.sid, className: roster.name, assignment: assignment,
+          page: p + 1, pages: n
+        });
+      }
+      btn.textContent = 'Stamping ' + (si + 1) + '/' + students.length + '…';
+    });
+    const ovBytes = ov.output('arraybuffer');
+
+    // Pass 2: template underneath, strip on top.
+    btn.textContent = 'Assembling…';
+    const out = await PDFLib.PDFDocument.create();
+    const tmpl = await PDFLib.PDFDocument.load(t.bytes, { ignoreEncryption: true });
+    const tIdx = [];
+    for (let p = 0; p < n; p++) tIdx.push(p);
+    const tEmb = await out.embedPdf(tmpl, tIdx);
+    const ovDoc = await PDFLib.PDFDocument.load(ovBytes);
+    const oIdx = [];
+    for (let k = 0; k < students.length * n; k++) oIdx.push(k);
+    const oEmb = await out.embedPdf(ovDoc, oIdx);
+    for (let si = 0; si < students.length; si++) {
+      for (let p = 0; p < n; p++) {
+        const sz = t.sizes[p];
+        const page = out.addPage([sz.w, sz.h]);
+        page.drawPage(tEmb[p], { x: 0, y: 0, width: sz.w, height: sz.h });
+        page.drawPage(oEmb[si * n + p], { x: 0, y: 0, width: sz.w, height: sz.h });
+      }
+    }
+    out.setTitle(roster.name + ' — ' + assignment);
+    const bytes = await out.save();
+
+    saveBatch(batch, {
+      rosterId: roster.id, className: roster.name, assignment: assignment, pages: n,
+      sids: students.map(s => s.sid), createdAt: new Date().toISOString()
+    });
+
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+    a.download = safePart(roster.name) + '_' + safePart(assignment) + '_stamped.pdf';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    showToast('Stamped worksheets ready — ' + students.length + ' students × ' + n + ' page' +
+      (n === 1 ? '' : 's'), 4200);
+  } catch (e) {
+    showToast('Could not build the PDF: ' + e.message, 6000);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Generate stamped worksheets';
+  }
+}
+
+/* ══════════════════════════════════════════════════════════
    2 · SPLIT
 
    scan.pages[i] = { thumb, qr, boundary, owner }
@@ -376,6 +681,7 @@ function resetSplit() {
   $('split-progress').style.display = 'none';
   $('split-review').style.display = 'none';
   $('export-success').classList.remove('is-visible');
+  $('class-pick-card').style.display = 'none';
   $('file-input').value = '';
 }
 
@@ -414,12 +720,14 @@ async function handleFile(file) {
     const doc = await task.promise;
     const total = doc.numPages;
 
-    scan = { fileName: file.name, bytes: bytes, numPages: total, pages: [], batches: {} };
+    scan = { fileName: file.name, bytes: bytes, numPages: total, pages: [], batches: {}, mode: 'cover' };
 
     const canvas = document.createElement('canvas');
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     const thumbCanvas = document.createElement('canvas');
     const thumbCtx = thumbCanvas.getContext('2d');
+    const stripCanvas = document.createElement('canvas');
+    const stripCtx = stripCanvas.getContext('2d', { willReadFrequently: true });
 
     let detector = null;
     if ('BarcodeDetector' in window) {
@@ -437,28 +745,59 @@ async function handleFile(file) {
       canvas.width = vp.width; canvas.height = vp.height;
       await page.render({ canvasContext: ctx, viewport: vp }).promise;
 
-      let found = null;
+      let found = null, stamp = null, flip = false;
+      // A coversheet code (TT1) or a stamped-page code (TT2). For TT2 the
+      // code's height on the page says whether the sheet went through
+      // the scanner upside down.
+      const take = (raw, cy, h) => {
+        if (!found) { const c = parsePayload(raw); if (c) { found = c; return; } }
+        if (!stamp) { const t = parseStampPayload(raw); if (t) { stamp = t; flip = cy > h / 2; } }
+      };
       if (detector) {
         // Native detection handles rotation itself, so a sheet fed
         // upside down needs no extra pass here.
         try {
           const hits = await detector.detect(canvas);
-          for (const h of hits) { const p = parsePayload(h.rawValue); if (p) { found = p; break; } }
+          for (const h of hits) take(h.rawValue, h.boundingBox.y + h.boundingBox.height / 2, canvas.height);
         } catch (e) { /* fall through to jsQR */ }
       }
-      if (!found) {
+      if (!found && !stamp) {
         const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
         const res = jsQR(img.data, img.width, img.height);
-        if (res) found = parsePayload(res.data);
+        if (res) take(res.data, (res.location.topLeftCorner.y + res.location.bottomRightCorner.y) / 2, img.height);
+      }
+      if (!found && !stamp) {
+        /* A stamped page's code is small (0.62in), so at the full-page
+           scale it can sit right at the edge of readable. Look again,
+           closer, at just the top strip — then the bottom one, in case
+           the sheet went in upside down. */
+        for (const where of ['top', 'bottom']) {
+          const hit = await readStrip(page, where, stripCanvas, stripCtx, detector, jsQR);
+          if (hit) { stamp = hit; flip = where === 'bottom'; break; }
+        }
       }
 
       const tw = 148, th = Math.round(tw * canvas.height / canvas.width);
       thumbCanvas.width = tw; thumbCanvas.height = th;
-      thumbCtx.drawImage(canvas, 0, 0, tw, th);
+      drawUpright(thumbCtx, canvas, tw, th, flip);
+      const thumb = thumbCanvas.toDataURL('image/jpeg', 0.6);
+      /* A page nobody could read gets a bigger preview, so the teacher
+         can make out the printed name in its strip when assigning it. */
+      let big = null;
+      if (!found && !stamp) {
+        const bw = 520, bh = Math.round(bw * canvas.height / canvas.width);
+        thumbCanvas.width = bw; thumbCanvas.height = bh;
+        drawUpright(thumbCtx, canvas, bw, bh, false);
+        big = thumbCanvas.toDataURL('image/jpeg', 0.7);
+      }
 
       scan.pages.push({
-        thumb: thumbCanvas.toDataURL('image/jpeg', 0.6),
+        thumb: thumb,
+        big: big,
         qr: found,
+        stamp: stamp,
+        flip: !!stamp && flip,
+        assign: stamp ? { sid: stamp.sid, page: stamp.page } : null,
         boundary: !!found,
         owner: found ? { sid: found.sid, name: found.name, spare: found.spare } : null
       });
@@ -469,6 +808,8 @@ async function handleFile(file) {
     }
 
     canvas.width = canvas.height = 0;             // release the big buffer
+    stripCanvas.width = stripCanvas.height = 0;
+    if (scan.pages.some(p => p.stamp)) scan.mode = 'stamp';
     // Fire-and-forget: everything needed is already extracted, and there
     // is no reason to hold the review screen behind worker cleanup.
     task.destroy().catch(() => {});
@@ -478,6 +819,33 @@ async function handleFile(file) {
     resetSplit();
     showToast('Could not read that PDF: ' + e.message, 6000);
   }
+}
+
+/* Renders only the top or bottom 1.4in of a page at 4x and looks for a
+   stamped-page code there. */
+async function readStrip(page, where, cv, cx, detector, jsQR) {
+  const SC = 4, H = 1.4 * 72 * SC;
+  const full = page.getViewport({ scale: SC });
+  const vp = where === 'top' ? full : page.getViewport({ scale: SC, offsetY: -(full.height - H) });
+  cv.width = full.width; cv.height = H;
+  cx.fillStyle = '#fff'; cx.fillRect(0, 0, cv.width, cv.height);
+  await page.render({ canvasContext: cx, viewport: vp }).promise;
+  if (detector) {
+    try {
+      const hits = await detector.detect(cv);
+      for (const h of hits) { const t = parseStampPayload(h.rawValue); if (t) return t; }
+    } catch (e) { /* fall through */ }
+  }
+  const img = cx.getImageData(0, 0, cv.width, cv.height);
+  const res = jsQR(img.data, img.width, img.height);
+  return res ? parseStampPayload(res.data) : null;
+}
+
+function drawUpright(c2d, src, w, h, flip) {
+  c2d.save();
+  if (flip) { c2d.translate(w, h); c2d.rotate(Math.PI); }
+  c2d.drawImage(src, 0, 0, w, h);
+  c2d.restore();
 }
 
 /* Groups are derived, never stored — every edit changes a page's
@@ -515,11 +883,20 @@ function majorityBatch() {
 async function showReview() {
   $('split-progress').style.display = 'none';
   $('split-review').style.display = '';
-  scan.rosterStudents = await loadRosterStudents();
+  if (scan.mode === 'stamp') await prepareStampReview();
+  else scan.rosterStudents = await loadRosterStudents();
   renderReview();
 }
 
+const HINT_COVER = 'Check the groups below before exporting. Click any page to move a boundary or ' +
+  'reassign it. A navy border marks the page a student\'s work starts on.';
+const HINT_STAMP = 'Check the groups below before exporting. Pages are sorted by the code on each one, ' +
+  'whatever order they were scanned in, and upside-down pages are turned the right way up. Click any ' +
+  'page to reassign it; a navy border marks a page you placed by hand.';
+
 function renderReview() {
+  $('review-hint').textContent = scan.mode === 'stamp' ? HINT_STAMP : HINT_COVER;
+  if (scan.mode === 'stamp') { renderStampReview(); return; }
   const groups = groupsOf();
   const real = groups.filter(g => !g.orphan);
   const named = real.filter(g => g.owner && g.owner.name);
@@ -638,7 +1015,15 @@ function openInspector(i) {
   inspPage = i;
   const p = scan.pages[i];
   $('insp-title').textContent = 'Page ' + (i + 1) + ' of ' + scan.numPages;
-  $('insp-img').src = p.thumb;
+  if (scan.mode === 'stamp') {
+    openStampInspector(i);
+    syncInspector();
+    $('insp').classList.add('is-open');
+    return;
+  }
+  $('insp-role-field').style.display = '';
+  $('insp-pno-field').style.display = 'none';
+  $('insp-img').src = p.big || p.thumb;
   $('insp-role').value = p.boundary ? 'boundary' : 'continue';
 
   const students = knownStudents();
@@ -660,12 +1045,19 @@ function openInspector(i) {
   $('insp').classList.add('is-open');
 }
 function syncInspector() {
+  if (scan && scan.mode === 'stamp') {
+    $('insp-who-field').style.display = '';
+    $('insp-other-field').style.display = 'none';
+    $('insp-pno-field').style.display = $('insp-who').value === '__skip' ? 'none' : '';
+    return;
+  }
   const isBoundary = $('insp-role').value === 'boundary';
   $('insp-who-field').style.display = isBoundary ? '' : 'none';
   $('insp-other-field').style.display =
     isBoundary && $('insp-who').value === '__other' ? '' : 'none';
 }
 function applyInspector() {
+  if (scan.mode === 'stamp') { applyStampInspector(); return; }
   const p = scan.pages[inspPage];
   if ($('insp-role').value === 'boundary') {
     const v = $('insp-who').value;
@@ -727,16 +1119,13 @@ function buildNames(groups) {
   const prefs = loadFnPrefs();
   const used = {};
   return groups.map(g => {
-    const page = (scan && g.start != null) ? scan.pages[g.start] : null;
     const parts = [];
-    if (prefs.className) {
-      parts.push(safePart(page && page.qr ? page.qr.className : (scan ? scanClassName() : '')));
-    }
-    if (prefs.studentName) parts.push(safePart(g.owner.name));
+    if (prefs.className) parts.push(safePart(g.className));
+    // A stamped page whose number is not on any class list has no name;
+    // its number stands in so the file is still identifiable.
+    if (prefs.studentName) parts.push(safePart(g.owner.name || (prefs.studentId ? '' : 'No' + g.owner.sid)));
     if (prefs.studentId)   parts.push(safePart(g.owner.sid));
-    if (prefs.assignment) {
-      parts.push(safePart((page && page.qr && page.qr.assignment) || (scan ? scanAssignment() : 'Work')));
-    }
+    if (prefs.assignment)  parts.push(safePart(g.assignment || 'Work'));
     let base = parts.filter(Boolean).join('_');
     if (!base) base = 'student';
     let name = base, n = 2;
@@ -760,16 +1149,49 @@ function hideExportSuccess() {
   $('export-success').classList.remove('is-visible');
 }
 
-async function exportSplit(forceZip) {
-  const groups = groupsOf().filter(g => !g.orphan && g.owner && g.owner.name);
+/* Everything that will become a file, in the order the files should
+   appear: one entry per student, each with the scan pages that are
+   theirs. Both modes land here, so export has one path. */
+function exportGroups() {
+  if (scan.mode === 'stamp') {
+    return groupsStamped().groups.map(g => ({
+      owner: g.owner, pages: g.pages.map(x => x.idx),
+      className: scan.className, assignment: scan.assignment
+    }));
+  }
+  return groupsOf().filter(g => !g.orphan && g.owner && g.owner.name).map(g => {
+    const idx = [];
+    for (let i = g.start; i <= g.end; i++) idx.push(i);
+    const page = scan.pages[g.start];
+    return {
+      owner: g.owner, pages: idx,
+      className: page.qr ? page.qr.className : scanClassName(),
+      assignment: (page.qr && page.qr.assignment) || scanAssignment()
+    };
+  });
+}
+
+function exportButtons(disabled) {
+  ['export-btn', 'export-zip-btn', 'export-combined-btn'].forEach(id => { $(id).disabled = disabled; });
+}
+
+function downloadBlob(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+
+/* how: 'folder' | 'zip' | 'combined' */
+async function exportSplit(how) {
+  const groups = exportGroups();
   if (!groups.length) { showToast('Nothing to export yet — assign at least one group'); return; }
 
   hideExportSuccess();
-  const btn = forceZip ? $('export-zip-btn') : $('export-btn');
+  const btn = how === 'zip' ? $('export-zip-btn') : how === 'combined' ? $('export-combined-btn') : $('export-btn');
   const label = btn.textContent;
-  btn.disabled = true;
-  $('export-btn').disabled = true;
-  $('export-zip-btn').disabled = true;
+  exportButtons(true);
   btn.textContent = 'Splitting…';
 
   try {
@@ -777,25 +1199,45 @@ async function exportSplit(forceZip) {
     const src = await PDFLib.PDFDocument.load(scan.bytes);
     const names = buildNames(groups);
     const files = [];
+    const combined = how === 'combined' ? await PDFLib.PDFDocument.create() : null;
 
     for (let gi = 0; gi < groups.length; gi++) {
       const g = groups[gi];
       btn.textContent = 'Splitting ' + (gi + 1) + '/' + groups.length + '…';
-      const out = await PDFLib.PDFDocument.create();
-      const idx = [];
-      for (let i = g.start; i <= g.end; i++) idx.push(i);
+      const out = combined || await PDFLib.PDFDocument.create();
       // copyPages carries the original page streams across, so a 300 DPI
       // scan is moved rather than re-encoded.
-      const copied = await out.copyPages(src, idx);
-      copied.forEach(pg => out.addPage(pg));
-      files.push({ name: names[gi], bytes: await out.save() });
+      const copied = await out.copyPages(src, g.pages);
+      copied.forEach((pg, k) => {
+        if (scan.pages[g.pages[k]].flip) {
+          pg.setRotation(PDFLib.degrees((pg.getRotation().angle + 180) % 360));
+        }
+        out.addPage(pg);
+      });
+      if (!combined) files.push({ name: names[gi], bytes: await out.save() });
       await new Promise(r => setTimeout(r, 0));
     }
+
+    const base = (safePart(groups[0].className) || 'split') +
+      (groups[0].assignment ? '_' + safePart(groups[0].assignment) : '');
+
+    if (combined) {
+      const name = base + '_combined.pdf';
+      downloadBlob(new Blob([await combined.save()], { type: 'application/pdf' }), name);
+      showExportSuccess('Downloaded one PDF with ' + groups.length + ' student' +
+        (groups.length === 1 ? '' : 's') + ' in class-list order, as "' + name + '".');
+      return;
+    }
+
+    if (scan.mode === 'stamp') {
+      files.push({ name: '_report_' + base + '.csv', bytes: new TextEncoder().encode(stampReportCsv()) });
+    }
+    const nPdf = groups.length;
 
     /* Writing into a folder the teacher picks avoids holding a whole
        second copy of the scan in memory as one Blob. Browsers without
        the picker get a zip instead. */
-    if (window.showDirectoryPicker && !forceZip) {
+    if (window.showDirectoryPicker && how === 'folder') {
       let dir = null;
       try {
         dir = await window.showDirectoryPicker({ mode: 'readwrite' });
@@ -814,47 +1256,304 @@ async function exportSplit(forceZip) {
           await w.write(f.bytes);
           await w.close();
         }
-        showExportSuccess('Wrote ' + files.length + ' file' + (files.length === 1 ? '' : 's') +
-          ' to "' + dir.name + '".');
-        showToast('Wrote ' + files.length + ' files to "' + dir.name + '"', 4200);
+        showExportSuccess('Wrote ' + nPdf + ' file' + (nPdf === 1 ? '' : 's') +
+          (scan.mode === 'stamp' ? ' and a report' : '') + ' to "' + dir.name + '".');
+        showToast('Wrote ' + nPdf + ' files to "' + dir.name + '"', 4200);
         return;
       }
     }
 
     const zip = ToolshedZip.makeZip(files);
-    const blob = new Blob([zip], { type: 'application/zip' });
-    const zipName = (safePart(scanClassName()) || 'split') + '_split.zip';
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = zipName;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-    showExportSuccess('Downloaded ' + files.length + ' file' + (files.length === 1 ? '' : 's') +
-      ' as "' + zipName + '".');
-    showToast('Downloaded ' + files.length + ' files as a zip', 4200);
+    const zipName = base + '_split.zip';
+    downloadBlob(new Blob([zip], { type: 'application/zip' }), zipName);
+    showExportSuccess('Downloaded ' + nPdf + ' file' + (nPdf === 1 ? '' : 's') +
+      (scan.mode === 'stamp' ? ' and a report' : '') + ' as "' + zipName + '".');
+    showToast('Downloaded ' + nPdf + ' files as a zip', 4200);
   } catch (e) {
     showToast('Export failed: ' + e.message, 6000);
   } finally {
-    btn.disabled = false;
-    $('export-btn').disabled = false;
-    $('export-zip-btn').disabled = false;
+    exportButtons(false);
     btn.textContent = label;
   }
+}
+
+/* ══════════════════════════════════════════════════════════
+   2b · SPLIT — stamped pages
+
+   Here every page carries its own owner and page number, so there are
+   no boundaries to find: pages are grouped by student and put in page
+   order, whatever order the stack was scanned in. A page whose code did
+   not read lands in an "unreadable" group for the teacher to assign.
+
+   scan.pages[i].assign = { sid, page } | null      (from the code, or by hand)
+   scan.pages[i].skip   = true  → left out of every file
+   ══════════════════════════════════════════════════════════ */
+async function prepareStampReview() {
+  const counts = {};
+  scan.pages.forEach(p => { if (p.stamp) counts[p.stamp.batch] = (counts[p.stamp.batch] || 0) + 1; });
+  let best = null, n = 0;
+  Object.keys(counts).forEach(b => { if (counts[b] > n) { n = counts[b]; best = b; } });
+  scan.stampBatch = best;
+  scan.stampPages = Math.max.apply(null, scan.pages
+    .filter(p => p.stamp && p.stamp.batch === best).map(p => p.stamp.pages));
+
+  const rec = loadBatches()[best] || null;
+  scan.batchRec = rec;
+  let roster = null;
+  try {
+    await ToolshedStore.ready();
+    if (rec) roster = await ToolshedStore.getRoster(rec.rosterId);
+    if (rec && !roster) {
+      const list = await ToolshedStore.listRosters();
+      const hit = list.find(r => r.name.toLowerCase() === rec.className.toLowerCase());
+      if (hit) roster = await ToolshedStore.getRoster(hit.id);
+    }
+  } catch (e) { roster = null; }
+  scan.stampRoster = roster;
+  scan.className = rec ? rec.className : '';
+  scan.assignment = rec ? rec.assignment : 'Work';
+
+  // No record of this print run here (stamped in another browser, or the
+  // class list was deleted): ask which class list the numbers belong to.
+  const card = $('class-pick-card');
+  if (!roster) {
+    card.style.display = '';
+    const sel = $('class-pick');
+    try { rosters = await ToolshedStore.listRosters(); } catch (e) { /* keep old list */ }
+    fillRosterSelect(sel);
+    sel.onchange = async () => {
+      scan.stampRoster = sel.value ? await ToolshedStore.getRoster(sel.value) : null;
+      if (!scan.batchRec) scan.className = scan.stampRoster ? scan.stampRoster.name : '';
+      renderReview();
+    };
+    const asg = $('assign-pick');
+    asg.value = '';
+    asg.oninput = () => { scan.assignment = asg.value.trim() || 'Work'; updateFilenamePreview(); };
+  } else {
+    card.style.display = 'none';
+  }
+}
+
+function stampNameMap() {
+  const m = {};
+  if (scan.stampRoster) scan.stampRoster.students.forEach(s => { if (s.sid) m[s.sid.toLowerCase()] = s.name; });
+  return m;
+}
+function expectedSids() {
+  if (scan.batchRec) return scan.batchRec.sids.slice();
+  if (scan.stampRoster) return scan.stampRoster.students.map(s => s.sid).filter(Boolean);
+  return [];
+}
+
+function groupsStamped() {
+  const names = stampNameMap();
+  const exp = expectedSids();
+  const rank = {};
+  exp.forEach((s, i) => { rank[s.toLowerCase()] = i; });
+  const by = {}, order = [], unassigned = [], skipped = [];
+  scan.pages.forEach((p, i) => {
+    if (p.skip) { skipped.push(i); return; }
+    if (!p.assign) { unassigned.push(i); return; }
+    const k = p.assign.sid.toLowerCase();
+    if (!by[k]) { by[k] = { sid: p.assign.sid, pages: [], stray: false }; order.push(k); }
+    by[k].pages.push({ idx: i, pno: p.assign.page });
+    if (p.stamp && !p.manual && p.stamp.batch !== scan.stampBatch) by[k].stray = true;
+  });
+  const N = scan.stampPages;
+  const groups = order.map(k => {
+    const g = by[k];
+    g.pages.sort((a, b) => a.pno - b.pno || a.idx - b.idx);
+    const seen = {}, dupes = [];
+    g.pages.forEach(x => { if (seen[x.pno] && dupes.indexOf(x.pno) < 0) dupes.push(x.pno); seen[x.pno] = true; });
+    const missing = [];
+    for (let q = 1; q <= N; q++) if (!seen[q]) missing.push(q);
+    return {
+      owner: { sid: g.sid, name: names[k] || '' }, pages: g.pages, missing: missing, dupes: dupes,
+      stray: g.stray, known: k in rank, rank: k in rank ? rank[k] : 1e9
+    };
+  });
+  groups.sort((a, b) => a.rank - b.rank ||
+    a.owner.sid.localeCompare(b.owner.sid, undefined, { numeric: true }));
+  const absent = exp.filter(s => !by[s.toLowerCase()]).map(s => ({ sid: s, name: names[s.toLowerCase()] || '' }));
+  return { groups, unassigned, skipped, absent };
+}
+
+function whoLabel(o) {
+  return o.name ? o.name : 'No. ' + o.sid;
+}
+
+function renderStampReview() {
+  const { groups, unassigned, skipped, absent } = groupsStamped();
+  const N = scan.stampPages;
+  $('stat-found').textContent = groups.length;
+  $('stat-pages').textContent = scan.numPages;
+  $('stat-missing').textContent = absent.length;
+
+  const warn = [];
+  let severe = false;
+  if (unassigned.length) {
+    severe = true;
+    warn.push('<strong>' + unassigned.length + ' page' + (unassigned.length > 1 ? 's' : '') +
+      ' could not be read.</strong> They are in the "Unreadable" row below — click one to say whose ' +
+      'page it is. The printed name in its top strip will tell you.');
+  }
+  if (absent.length) {
+    warn.push('<strong>No pages at all from ' + absent.length + ' student' + (absent.length > 1 ? 's' : '') +
+      ':</strong> ' + absent.map(a => esc(whoLabel(a))).join(', ') + '.');
+  }
+  const short = groups.filter(g => g.missing.length);
+  if (short.length) {
+    severe = true;
+    warn.push('<strong>' + short.length + ' student' + (short.length > 1 ? 's are' : ' is') +
+      ' missing a page.</strong> Check for a page left on a desk or an unreadable page that is theirs.');
+  }
+  if (groups.some(g => g.dupes.length)) {
+    warn.push('<strong>Some pages appear twice</strong> (marked below) — a page scanned twice, or a ' +
+      'student given two copies. Both are kept in the file.');
+  }
+  if (groups.some(g => g.stray)) {
+    warn.push('<strong>Some pages are from a different print run</strong> (marked below) — check they ' +
+      'belong to this assignment.');
+  }
+  if (groups.some(g => !g.known) && (scan.batchRec || scan.stampRoster)) {
+    warn.push('<strong>Some numbers are not on the class list</strong> (marked below). Their files are ' +
+      'named by number.');
+  }
+  $('review-warnings').innerHTML = warn.length
+    ? '<div class="notice ' + (severe ? 'notice--error' : 'notice--caution') + '">' +
+      warn.map(w => '<p style="margin:0 0 6px">' + w + '</p>').join('') + '</div>'
+    : '';
+
+  const thumb = (i, label) => {
+    const p = scan.pages[i];
+    return '<div class="thumb' + (p.manual ? ' boundary' : '') + '" data-page="' + i + '">' +
+      '<img src="' + p.thumb + '" alt="Scan page ' + (i + 1) + '"/>' +
+      (label ? '<span class="tag ' + (p.manual ? 'tag--accent' : 'tag--ok') + ' pno">' + label + '</span>' : '') +
+      '<span class="thumb-num t-meta">' + (i + 1) + '</span></div>';
+  };
+
+  let html = groups.map(g => {
+    const flagged = g.missing.length || g.dupes.length || g.stray || !g.known;
+    const name = g.owner.name
+      ? '<span class="row__name">' + esc(g.owner.name) + '</span>'
+      : '<span class="row__name" style="color:var(--flag)">No. ' + esc(g.owner.sid) + '</span>';
+    const tags = [];
+    tags.push(g.missing.length
+      ? '<span class="tag tag--flag">missing p. ' + g.missing.join(', ') + '</span>'
+      : '<span class="tag tag--ok">' + N + '/' + N + ' pages</span>');
+    if (g.dupes.length) tags.push('<span class="tag tag--flag">p. ' + g.dupes.join(', ') + ' twice</span>');
+    if (g.stray) tags.push('<span class="tag tag--flag">other print run</span>');
+    if (!g.known && (scan.batchRec || scan.stampRoster)) tags.push('<span class="tag tag--flag">not on list</span>');
+    return '<div class="row' + (flagged ? ' row--flagged' : '') + '">' +
+      '<div class="row__main">' + name + '<div class="row__meta">No. ' + esc(g.owner.sid) + '</div></div>' +
+      tags.join('') +
+      '<div class="thumbs">' + g.pages.map(x => thumb(x.idx, 'P' + x.pno)).join('') + '</div></div>';
+  }).join('');
+
+  if (unassigned.length) {
+    html = '<div class="row row--flagged"><div class="row__main">' +
+      '<span class="row__name" style="color:var(--flag)">Unreadable</span>' +
+      '<div class="row__meta">Click a page to say whose it is</div></div>' +
+      '<span class="tag tag--flag">' + unassigned.length + ' page' + (unassigned.length > 1 ? 's' : '') + '</span>' +
+      '<div class="thumbs">' + unassigned.map(i => thumb(i, '')).join('') + '</div></div>' + html;
+  }
+  if (skipped.length) {
+    html += '<div class="row"><div class="row__main"><span class="row__name">Left out</span>' +
+      '<div class="row__meta">Not in any file</div></div>' +
+      '<div class="thumbs">' + skipped.map(i => thumb(i, '')).join('') + '</div></div>';
+  }
+  $('groups').innerHTML = html;
+  $('groups').querySelectorAll('.thumb').forEach(el => {
+    el.addEventListener('click', () => openInspector(parseInt(el.dataset.page, 10)));
+  });
+  updateFilenamePreview();
+}
+
+function openStampInspector(i) {
+  const p = scan.pages[i];
+  $('insp-role-field').style.display = 'none';
+  $('insp-img').src = p.big || p.thumb;
+  const names = stampNameMap();
+  const sids = expectedSids();
+  scan.pages.forEach(q => { if (q.assign && sids.indexOf(q.assign.sid) < 0) sids.push(q.assign.sid); });
+  $('insp-who').innerHTML = '<option value="">— choose a student —</option>' +
+    sids.map(s => '<option value="' + esc(s) + '">' +
+      esc(names[s.toLowerCase()] ? names[s.toLowerCase()] + ' (No. ' + s + ')' : 'No. ' + s) + '</option>').join('') +
+    '<option value="__skip">Leave this page out</option>';
+  $('insp-who').value = p.skip ? '__skip' : (p.assign ? p.assign.sid : '');
+  const N = scan.stampPages;
+  let opts = '';
+  for (let q = 1; q <= N; q++) opts += '<option value="' + q + '">Page ' + q + ' of ' + N + '</option>';
+  $('insp-pno').innerHTML = opts;
+  $('insp-pno').value = p.assign ? String(p.assign.page) : '1';
+  $('insp-detected').textContent = p.stamp
+    ? 'The code on this page reads No. ' + p.stamp.sid + ', page ' + p.stamp.page + ' of ' + p.stamp.pages +
+      (p.flip ? ' (it was scanned upside down and will be turned the right way up).' : '.')
+    : 'No code could be read on this page.';
+}
+
+function applyStampInspector() {
+  const p = scan.pages[inspPage];
+  const v = $('insp-who').value;
+  if (!v) { showToast('Choose whose page this is'); return; }
+  if (v === '__skip') {
+    p.skip = true; p.assign = null;
+  } else {
+    p.skip = false;
+    p.assign = { sid: v, page: parseInt($('insp-pno').value, 10) || 1 };
+  }
+  p.manual = true;
+  $('insp').classList.remove('is-open');
+  renderReview();
+}
+
+/* Spreadsheet-friendly summary written beside the split files: who
+   handed in, which pages are missing, which scan pages need a look.
+   BOM so Excel reads Vietnamese names correctly. */
+function stampReportCsv() {
+  const { groups, unassigned, absent } = groupsStamped();
+  const N = scan.stampPages;
+  const q = v => {
+    const s = String(v == null ? '' : v);
+    return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  };
+  const rows = [['Number', 'Name', 'Pages found', 'Pages expected', 'Missing pages', 'Notes']];
+  groups.forEach(g => rows.push([g.owner.sid, g.owner.name, g.pages.length, N, g.missing.join(' '),
+    [g.dupes.length ? 'page ' + g.dupes.join(' ') + ' twice' : '', g.stray ? 'other print run' : '',
+     g.known ? '' : 'not on class list'].filter(Boolean).join('; ')]));
+  absent.forEach(a => rows.push([a.sid, a.name, 0, N, '', 'no pages in the scan']));
+  if (unassigned.length) {
+    rows.push(['', '', '', '', '', 'Unreadable scan pages left out: ' + unassigned.map(i => i + 1).join(' ')]);
+  }
+  return '﻿' + rows.map(r => r.map(q).join(',')).join('\r\n') + '\r\n';
 }
 
 /* ══════════════════════════════════════════════════════════
    WIRING
    ══════════════════════════════════════════════════════════ */
 function switchTab(which) {
-  $('tab-covers').setAttribute('aria-selected', which === 'covers');
-  $('tab-split').setAttribute('aria-selected', which === 'split');
-  $('screen-covers').classList.toggle('active', which === 'covers');
-  $('screen-split').classList.toggle('active', which === 'split');
+  ['covers', 'stamp', 'split'].forEach(t => {
+    $('tab-' + t).setAttribute('aria-selected', which === t);
+    $('screen-' + t).classList.toggle('active', which === t);
+  });
 }
 
 $('tab-covers').addEventListener('click', () => switchTab('covers'));
+$('tab-stamp').addEventListener('click', () => switchTab('stamp'));
 $('tab-split').addEventListener('click', () => switchTab('split'));
 $('cov-generate').addEventListener('click', generateCovers);
+$('stamp-generate').addEventListener('click', generateStamped);
+$('stamp-drop').addEventListener('click', () => $('stamp-file').click());
+$('stamp-file').addEventListener('change', e => handleTemplate(e.target.files[0]));
+['dragenter', 'dragover'].forEach(t => $('stamp-drop').addEventListener(t, e => {
+  e.preventDefault(); $('stamp-drop').classList.add('is-over');
+}));
+['dragleave', 'drop'].forEach(t => $('stamp-drop').addEventListener(t, e => {
+  e.preventDefault(); $('stamp-drop').classList.remove('is-over');
+}));
+$('stamp-drop').addEventListener('drop', e => {
+  if (e.dataTransfer.files && e.dataTransfer.files[0]) handleTemplate(e.dataTransfer.files[0]);
+});
 
 $('drop').addEventListener('click', () => $('file-input').click());
 $('file-input').addEventListener('change', e => handleFile(e.target.files[0]));
@@ -869,11 +1568,12 @@ $('drop').addEventListener('drop', e => {
 });
 $('cancel-scan').addEventListener('click', () => { cancelRequested = true; });
 $('start-over').addEventListener('click', resetSplit);
-$('export-btn').addEventListener('click', () => exportSplit(false));
-$('export-zip-btn').addEventListener('click', () => exportSplit(true));
+$('export-btn').addEventListener('click', () => exportSplit('folder'));
+$('export-zip-btn').addEventListener('click', () => exportSplit('zip'));
+$('export-combined-btn').addEventListener('click', () => exportSplit('combined'));
 $('insp-role').addEventListener('change', syncInspector);
 $('insp-who').addEventListener('change', syncInspector);
-$('insp-cancel').addEventListener('click', () => $('insp').classList.add('hidden'));
+$('insp-cancel').addEventListener('click', () => $('insp').classList.remove('is-open'));
 $('insp-apply').addEventListener('click', applyInspector);
 $('insp').addEventListener('click', e => { if (e.target === $('insp')) $('insp').classList.remove('is-open'); });
 document.addEventListener('keydown', e => {

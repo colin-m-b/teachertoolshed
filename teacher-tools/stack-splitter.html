@@ -14,7 +14,9 @@
 <style>
   .screen{display:none}
   .screen.active{display:block}
-  .mode-tabs{max-width:420px}
+  .mode-tabs{max-width:640px}
+  #stamp-file-info{margin-top:10px}
+  .pno{position:absolute;top:2px;left:2px}
   #export-success{display:none}
   #export-success.is-visible{display:flex}
 
@@ -29,7 +31,7 @@
 
   /* ── page inspector modal ── */
   .insp-body{display:flex;gap:16px;flex-wrap:wrap}
-  .insp-body img{max-width:230px;border:var(--hairline)}
+  .insp-body img{max-width:300px;border:var(--hairline)}
   .insp-side{flex:1;min-width:220px}
 
   @media print { body{display:none} }
@@ -51,8 +53,9 @@
   <div class="page-head">
     <p class="page-eyebrow">No. 03</p>
     <h1 class="page-title">Stack Splitter</h1>
-    <p class="page-sub">Print a QR coversheet for each student, collect the handwritten work as one
-      stack, scan it in one pass — then drop the scan here to get a separate PDF per student.</p>
+    <p class="page-sub">Print a QR coversheet for each student — or stamp every page of a worksheet
+      with the student's name and a code — collect the handwritten work as one stack, scan it in one
+      pass, then drop the scan here to get a separate PDF per student.</p>
   </div>
 
   <div class="notice notice--privacy">
@@ -61,8 +64,9 @@
   </div>
 
   <div class="tabs mode-tabs" role="tablist">
-    <button class="tab" id="tab-covers" role="tab" aria-selected="true">1 · Coversheets</button>
-    <button class="tab" id="tab-split" role="tab" aria-selected="false">2 · Split a scan</button>
+    <button class="tab" id="tab-covers" role="tab" aria-selected="true">Coversheets</button>
+    <button class="tab" id="tab-stamp" role="tab" aria-selected="false">Stamped worksheets</button>
+    <button class="tab" id="tab-split" role="tab" aria-selected="false">Split a scan</button>
   </div>
 
   <!-- ══════════════ COVERSHEETS ══════════════ -->
@@ -91,6 +95,37 @@
     <p class="hint" style="margin-top:14px">Print single-sided, hand one to each student, and have
       them put it on top of their work. Any number of pages per student is fine — the next coversheet
       is what marks the end.</p>
+  </div>
+
+  <!-- ══════════════ STAMPED WORKSHEETS ══════════════ -->
+  <div class="screen" id="screen-stamp">
+    <div class="card">
+      <div class="field">
+        <label>Class list <span class="required-mark">*</span></label>
+        <select id="stamp-roster"><option value="">Loading…</option></select>
+        <p class="hint">Every student needs an ID number, because the codes carry the number and not
+          the name. Students without one can be numbered here.</p>
+      </div>
+      <div class="field">
+        <label>Assignment <span class="required-mark">*</span></label>
+        <input type="text" id="stamp-assignment" placeholder="e.g. Bell-ringer Week 12" maxlength="60"/>
+      </div>
+      <div class="field">
+        <label>Worksheet PDF <span class="required-mark">*</span></label>
+        <div class="drop" id="stamp-drop">
+          <div class="drop__title">Drop the worksheet here</div>
+          <div class="drop__sub">or click to choose a PDF</div>
+        </div>
+        <input type="file" id="stamp-file" accept="application/pdf" style="display:none"/>
+        <div id="stamp-file-info"></div>
+      </div>
+      <div id="stamp-warnings"></div>
+      <button class="btn btn--primary btn--full" id="stamp-generate">Generate stamped worksheets</button>
+    </div>
+    <p class="hint" style="margin-top:14px">Leave the <strong>top inch of every page blank</strong>, and
+      take out any "Name:" line — the tool prints each student's name, number and a small QR code there.
+      You get one PDF with a personal copy for every student. Pages can come back in any order or
+      upside down; each page says whose it is and which page it is.</p>
   </div>
 
   <!-- ══════════════ SPLIT ══════════════ -->
@@ -122,8 +157,20 @@
         <div class="stat"><div class="stat__num" id="stat-pages">0</div><div class="stat__lbl">pages</div></div>
         <div class="stat"><div class="stat__num stat__num--flag" id="stat-missing">0</div><div class="stat__lbl">not found</div></div>
       </div>
+      <div class="card" id="class-pick-card" style="display:none">
+        <div class="field">
+          <label>Which class list are these worksheets from?</label>
+          <select id="class-pick"></select>
+          <p class="hint">The page codes carry ID numbers only. These worksheets were stamped in a
+            different browser, so choose the class list to put names to the numbers.</p>
+        </div>
+        <div class="field">
+          <label>Assignment name, for the file names</label>
+          <input type="text" id="assign-pick" placeholder="e.g. Bell-ringer Week 12" maxlength="60"/>
+        </div>
+      </div>
       <div id="review-warnings"></div>
-      <p class="hint" style="margin-bottom:12px">Check the groups below before exporting. Click any
+      <p class="hint" id="review-hint" style="margin-bottom:12px">Check the groups below before exporting. Click any
         page to move a boundary or reassign it. A navy border marks the page a student's work starts on.</p>
       <div class="rows" id="groups"></div>
 
@@ -153,6 +200,7 @@
       <div class="actions">
         <span class="actions__spacer"></span>
         <button class="btn btn--ghost" id="start-over">Start over</button>
+        <button class="btn btn--secondary" id="export-combined-btn">One combined PDF</button>
         <button class="btn btn--secondary" id="export-zip-btn">Download as .zip</button>
         <button class="btn btn--primary" id="export-btn">Save to a folder…</button>
       </div>
@@ -168,7 +216,7 @@
     <div class="insp-body">
       <img id="insp-img" alt=""/>
       <div class="insp-side">
-        <div class="field">
+        <div class="field" id="insp-role-field">
           <label>This page</label>
           <select id="insp-role">
             <option value="continue">Continues the student above</option>
@@ -178,6 +226,10 @@
         <div class="field" id="insp-who-field">
           <label>Whose work?</label>
           <select id="insp-who"></select>
+        </div>
+        <div class="field" id="insp-pno-field" style="display:none">
+          <label>Which page of the worksheet?</label>
+          <select id="insp-pno"></select>
         </div>
         <div class="field" id="insp-other-field" style="display:none">
           <label>Name</label>

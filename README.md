@@ -6,7 +6,7 @@ teachertoolshed.com — free classroom tools, made by a real teacher.
 
 1. **Pure Writer** — in-class writing with no spellcheck, no grammar fixes and no pasting from outside. Exports MLA-formatted PDF or Word.
 2. **Presentation Tracker** — notes, a timer and rubric scoring while students present, with per-student overrides on a group score.
-3. **Stack Splitter** — QR coversheets on handwritten work, one pass through the copier, then split the scan back into one named PDF per student.
+3. **Stack Splitter** — QR coversheets on handwritten work, or a worksheet stamped with each student's name and a code on every page; one pass through the copier, then split the scan back into one named PDF per student (or one combined PDF).
 4. **Talk Tracker** — tap names during a seminar or debate to record who spoke, and leave with evidence instead of an impression.
 5. **Seating Chart Maker** — arrange a room, randomize, swap names, print to PDF.
 6. **Hexagonal Activity Creator** — students connect concepts, terms and characters their own way; shared to students by link.
